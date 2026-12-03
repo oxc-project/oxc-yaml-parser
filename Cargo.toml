@@ -108,4 +108,4 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols" # set to `false` for debug information
 debug = false # set to `true` for debug information
-panic = "abort" # Let it crash and force ourselves to write safe Rust.
+# No `panic = "abort"`: `tasks/conformance` records a parser panic with `catch_unwind` and goes on, which a release run needs too.
