@@ -99,3 +99,13 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.release]
+# Configurations explicitly listed here for clarity.
+# Using the best options for performance.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols" # set to `false` for debug information
+debug = false # set to `true` for debug information
+# No `panic = "abort"`: `tasks/conformance` records a parser panic with `catch_unwind` and goes on, which a release run needs too.
