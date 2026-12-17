@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10](https://github.com/oxc-project/oxc-yaml-parser/compare/oxc-yaml-parser-v0.0.9...oxc-yaml-parser-v0.0.10) - 2026-12-17
+
+### Other
+
+- *(benchmark)* count instructions with Seabed ([#65](https://github.com/oxc-project/oxc-yaml-parser/pull/65))
+
 ## [0.0.9](https://github.com/oxc-project/oxc-yaml-parser/compare/oxc-yaml-parser-v0.0.8...oxc-yaml-parser-v0.0.9) - 2026-11-25
 
 ### Added
