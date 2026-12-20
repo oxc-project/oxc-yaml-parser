@@ -26,7 +26,6 @@ criterion2 = { version = "3.2.0", default-features = false }
 
 [features]
 default = []
-codspeed = ["criterion2/codspeed"]
 
 [[bench]]
 name = "self"
