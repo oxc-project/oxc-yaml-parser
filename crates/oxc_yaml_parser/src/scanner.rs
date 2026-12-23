@@ -11,7 +11,7 @@
 //!
 //! The core machinery — the simple key stack, the indent stack with
 //! synthesized `Block*` tokens, and the flow level with implicit flow mapping
-//! states — deliberately mirrors libyaml/saphyr; do not "improve" it without
+//! states (one [`FlowState`] per level here) — deliberately mirrors libyaml/saphyr; do not "improve" it without
 //! cross-checking against the yaml-test-suite.
 
 // Byte offsets are bounded to u32 by the parser's up-front source-length
@@ -175,12 +175,16 @@ struct Indent {
     needs_block_end: bool,
 }
 
-/// Whether a flow sequence may hold / holds an implicit `key: value` mapping
-/// (`[ a: b ]`), which requires synthesizing `FlowMapping*` tokens.
+/// What the scanner is in at a flow level.
+/// An implicit `key: value` pair of a sequence (`[ a: b ]`) requires synthesizing `FlowMapping*` tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImplicitMappingState {
-    Possible,
-    Inside,
+enum FlowState {
+    Mapping,
+    Sequence,
+    /// After the `:` of an implicit pair in a sequence.
+    ImplicitPair,
+    /// After the `?` of an explicit pair in a sequence.
+    ExplicitPair,
 }
 
 type ScanResult<T = ()> = Result<T, Error>;
@@ -272,8 +276,9 @@ pub struct Scanner<'a> {
     tokens_parsed: usize,
     /// Whether all characters since the last newline were whitespace.
     leading_whitespace: bool,
-    flow_mapping_started: bool,
-    implicit_flow_mapping_states: Vec<ImplicitMappingState>,
+    /// One entry per open flow collection,
+    /// so that a `,` or `:` inside a mapping does not touch the implicit pair of an outer sequence.
+    flow_states: Vec<FlowState>,
     /// Whether a document has started (`---` or content) and not yet ended (`...`).
     /// A BOM is only skipped outside a document; inside one it is content.
     in_document: bool,
@@ -299,8 +304,7 @@ impl<'a> Scanner<'a> {
             flow_level: 0,
             tokens_parsed: 0,
             leading_whitespace: true,
-            flow_mapping_started: false,
-            implicit_flow_mapping_states: Vec::new(),
+            flow_states: Vec::new(),
             in_document: false,
         }
     }
@@ -739,11 +743,11 @@ impl<'a> Scanner<'a> {
         let start = self.pos;
         self.bump();
 
-        if kind == TokenKind::FlowMappingStart {
-            self.flow_mapping_started = true;
+        self.flow_states.push(if kind == TokenKind::FlowMappingStart {
+            FlowState::Mapping
         } else {
-            self.implicit_flow_mapping_states.push(ImplicitMappingState::Possible);
-        }
+            FlowState::Sequence
+        });
 
         let token_end = self.pos;
         self.skip_ws_to_eol(true)?;
@@ -753,14 +757,20 @@ impl<'a> Scanner<'a> {
     }
 
     fn fetch_flow_collection_end(&mut self, kind: TokenKind) -> ScanResult {
+        // Mismatched or unopened: `[a}`, `a: ]`.
+        let state = self.flow_states.pop();
+        let in_mapping = state.map(|state| state == FlowState::Mapping);
+        if in_mapping != Some(kind == TokenKind::FlowMappingEnd) {
+            return Err(self.error(ErrorKind::UnexpectedFlowIndicator, self.pos));
+        }
+
         self.remove_simple_key()?;
         self.decrease_flow_level();
 
         self.simple_key_allowed = false;
 
-        if kind == TokenKind::FlowSequenceEnd {
-            self.end_implicit_mapping(self.pos);
-            self.implicit_flow_mapping_states.pop();
+        if state == Some(FlowState::ImplicitPair) {
+            self.tokens.push_back(Token::synthesized(TokenKind::FlowMappingEnd, self.pos));
         }
 
         let start = self.pos;
@@ -788,7 +798,14 @@ impl<'a> Scanner<'a> {
         self.remove_simple_key()?;
         self.simple_key_allowed = true;
 
-        self.end_implicit_mapping(self.pos);
+        if let Some(state @ (FlowState::ImplicitPair | FlowState::ExplicitPair)) =
+            self.flow_states.last_mut()
+        {
+            if *state == FlowState::ImplicitPair {
+                self.tokens.push_back(Token::synthesized(TokenKind::FlowMappingEnd, self.pos));
+            }
+            *state = FlowState::Sequence;
+        }
 
         let start = self.pos;
         self.bump();
@@ -849,9 +866,8 @@ impl<'a> Scanner<'a> {
                 return Err(self.error(ErrorKind::UnexpectedIndicator, self.pos));
             }
             self.roll_indent(self.col, None, TokenKind::BlockMappingStart, start);
-        } else {
-            // The scanner, upon emitting a `Key`, will prepend a `MappingStart` event.
-            self.flow_mapping_started = true;
+        } else if let Some(state @ FlowState::Sequence) = self.flow_states.last_mut() {
+            *state = FlowState::ExplicitPair;
         }
 
         self.remove_simple_key()?;
@@ -886,10 +902,12 @@ impl<'a> Scanner<'a> {
         let start = self.pos;
         let start_col = self.col;
         let is_implicit_flow_mapping =
-            !self.implicit_flow_mapping_states.is_empty() && !self.flow_mapping_started;
-        if is_implicit_flow_mapping {
-            *self.implicit_flow_mapping_states.last_mut().unwrap() = ImplicitMappingState::Inside;
-        }
+            if let Some(state @ FlowState::Sequence) = self.flow_states.last_mut() {
+                *state = FlowState::ImplicitPair;
+                true
+            } else {
+                false
+            };
 
         // Skip over ':'.
         self.bump();
@@ -1562,17 +1580,6 @@ impl<'a> Scanner<'a> {
         if self.flow_level > 0 {
             self.flow_level -= 1;
             self.simple_keys.pop().unwrap();
-        }
-    }
-
-    /// If an implicit mapping had started, end it (does not pop the state).
-    fn end_implicit_mapping(&mut self, at: usize) {
-        if let Some(implicit_mapping) = self.implicit_flow_mapping_states.last_mut()
-            && *implicit_mapping == ImplicitMappingState::Inside
-        {
-            self.flow_mapping_started = false;
-            *implicit_mapping = ImplicitMappingState::Possible;
-            self.tokens.push_back(Token::synthesized(TokenKind::FlowMappingEnd, at));
         }
     }
 

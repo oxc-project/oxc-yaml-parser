@@ -434,6 +434,61 @@ fn syntax_error_is_fail_fast() {
 }
 
 #[test]
+fn malformed_flow_collection_is_an_error() {
+    let allocator = Allocator::default();
+    for (source, at) in [
+        ("a: { b['c'].d }", "['c'].d }"),
+        ("a: [b ['c'] d]", "['c'] d]"),
+        ("a: {{ b['c'].d }}", "['c'].d }}"),
+        ("[a: [b] c]", "c]"),
+        ("{a: 'b' ? c}", "? c}"),
+        ("[,a]", ",a]"),
+        ("{,a}", ",a}"),
+        ("[a,,b]", ",b]"),
+        ("{a,,b}", ",b}"),
+        ("[a: {,b}]", ",b}]"),
+        ("[a: }]", "}]"),
+        ("{a: [b: c}", "}"),
+        ("[a: b: c]", ": c]"),
+        ("[a}", "}"),
+        ("{a]", "]"),
+        ("a: ]", "]"),
+    ] {
+        let error = Parser::new(&allocator, source).parse().expect_err(source);
+        assert_eq!(&source[error.span.start as usize..], at, "{source:?}");
+    }
+    for source in ["[a, b,]", "{a, b: c,}", "[a: b, ? c : d,]", "[]", "{}"] {
+        parse(&allocator, source);
+    }
+}
+
+#[test]
+fn flow_mapping_inside_an_implicit_pair() {
+    let allocator = Allocator::default();
+    let source = "[a: {b: 1, c: [d, e: 2], f}, g: h]";
+    let root = parse(&allocator, source);
+    let Content::FlowSequence(sequence) = &body(&root).content else {
+        panic!("expected flow sequence");
+    };
+    let pairs: Vec<&MappingItem> = sequence
+        .children
+        .iter()
+        .map(|entry| match entry {
+            FlowSequenceEntry::Pair(item) => &**item,
+            FlowSequenceEntry::Item(_) => panic!("expected pair"),
+        })
+        .collect();
+    let spans: Vec<&str> = pairs.iter().map(|pair| pair.span.slice(source)).collect();
+    assert_eq!(spans, ["a: {b: 1, c: [d, e: 2], f}", "g: h"]);
+
+    let Content::FlowMapping(mapping) = &value_node(pairs[0]).content else {
+        panic!("expected flow mapping");
+    };
+    let spans: Vec<&str> = mapping.children.iter().map(|item| item.span.slice(source)).collect();
+    assert_eq!(spans, ["b: 1", "c: [d, e: 2]", "f"]);
+}
+
+#[test]
 fn s7bg_colon_followed_by_flow_indicator_in_block() {
     // yaml-test-suite S7BG: `:,` is a valid plain scalar in block context.
     let allocator = Allocator::default();
