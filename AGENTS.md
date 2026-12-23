@@ -13,7 +13,6 @@ The reference is what [yaml@2](https://github.com/eemeli/yaml) (Prettier's YAML 
   - A BOM is skipped only outside a document (the stream start, after `...`); inside one it is content (libyaml skips it at any line start)
 - What Prettier tolerates beyond a strict YAML 1.2 parser (unknown directives, unresolved tags, duplicate keys, ...) must parse:
   `tasks/conformance/fixtures/edge/README.md` lists them.
-- Rejecting invalid YAML is a non-goal.
 
 ## Scope
 
