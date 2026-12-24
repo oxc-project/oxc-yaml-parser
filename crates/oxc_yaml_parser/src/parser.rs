@@ -422,37 +422,27 @@ impl<'a> Parser<'a> {
                     let span = Span::new(start_token.span.start, end_token.span.end);
                     return Ok(Content::FlowSequence(self.alloc(FlowSequence { span, children })));
                 }
-                TokenKind::FlowEntry => {
-                    self.next()?;
-                }
-                TokenKind::Key | TokenKind::Value => {
-                    // An explicit pair (`[? a: b]`), or an implicit pair for
-                    // which the scanner did not synthesize a `FlowMappingStart`.
+                TokenKind::Key => {
+                    // An explicit pair (`[? a: b]`).
                     let item = self.parse_mapping_item()?;
                     children.push(FlowSequenceEntry::Pair(self.alloc(item)));
                 }
-                _ => {
-                    // An implicit single pair (`[a: b]`) is surfaced by the
-                    // scanner as a synthesized `FlowMappingStart` wrapper.
-                    let is_synthesized_pair = {
-                        let token = self.peek()?;
-                        token.kind == TokenKind::FlowMappingStart && token.synthesized
-                    };
-                    let node = self.parse_node(false)?;
-                    if is_synthesized_pair {
-                        if let Content::FlowMapping(mapping) = node.content {
-                            let mut mapping = mapping.unbox();
-                            debug_assert_eq!(mapping.children.len(), 1);
-                            if let Some(item) = mapping.children.pop() {
-                                children.push(FlowSequenceEntry::Pair(self.alloc(item)));
-                            }
-                            continue;
-                        }
-                        unreachable!("synthesized FlowMappingStart must produce a FlowMapping");
+                // An implicit single pair (`[a: b]`) is surfaced by the
+                // scanner as a synthesized `FlowMappingStart` wrapper.
+                TokenKind::FlowMappingStart if self.peek()?.synthesized => {
+                    self.next()?;
+                    let item = self.parse_mapping_item()?;
+                    if self.eat(TokenKind::FlowMappingEnd)?.is_none() {
+                        return Err(self.flow_separator_error()?);
                     }
+                    children.push(FlowSequenceEntry::Pair(self.alloc(item)));
+                }
+                _ => {
+                    let node = self.parse_node(false)?;
                     children.push(FlowSequenceEntry::Item(self.alloc(node)));
                 }
             }
+            self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
         }
     }
 
@@ -471,9 +461,6 @@ impl<'a> Parser<'a> {
                         Span::new(start_token.span.start, end_token.span.end)
                     };
                     return Ok(Content::FlowMapping(self.alloc(FlowMapping { span, children })));
-                }
-                TokenKind::FlowEntry => {
-                    self.next()?;
                 }
                 TokenKind::Key | TokenKind::Value => {
                     children.push(self.parse_mapping_item()?);
@@ -500,7 +487,22 @@ impl<'a> Parser<'a> {
                     ));
                 }
             }
+            self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
         }
+    }
+
+    /// After a flow collection entry: consume the `,`, or leave the closing `end` token.
+    /// Accepting anything else would read `{ b['c'].d }` as `{ b, ['c'], .d }`.
+    fn expect_flow_separator(&mut self, end: TokenKind) -> ParseResult<()> {
+        if self.eat(TokenKind::FlowEntry)?.is_none() && self.peek_kind()? != end {
+            return Err(self.flow_separator_error()?);
+        }
+        Ok(())
+    }
+
+    fn flow_separator_error(&mut self) -> ParseResult<Error> {
+        let what = "token after a flow collection entry, expected `,` or the closing bracket";
+        Ok(Error::new(ErrorKind::UnexpectedToken(what), self.peek()?.span))
     }
 }
 
