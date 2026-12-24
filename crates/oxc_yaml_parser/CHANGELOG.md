@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10](https://github.com/oxc-project/oxc-yaml-parser/compare/oxc-yaml-parser-v0.0.9...oxc-yaml-parser-v0.0.10) - 2026-12-24
+
+### Fixed
+
+- *(parser)* stop misreading flow collection entries ([#70](https://github.com/oxc-project/oxc-yaml-parser/pull/70))
+
+### Other
+
+- *(benchmark)* replace CodSpeed with Seabed's Valgrind cycle estimates ([#67](https://github.com/oxc-project/oxc-yaml-parser/pull/67))
+- *(benchmark)* count instructions with Seabed ([#65](https://github.com/oxc-project/oxc-yaml-parser/pull/65))
+
 ## [0.0.9](https://github.com/oxc-project/oxc-yaml-parser/compare/oxc-yaml-parser-v0.0.8...oxc-yaml-parser-v0.0.9) - 2026-11-25
 
 ### Added
