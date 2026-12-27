@@ -609,3 +609,245 @@ fn document_indicator_only_at_column_zero_ends_a_plain_scalar() {
         assert_eq!(node.span.slice(source), scalar, "{source:?}");
     }
 }
+
+#[test]
+fn deeply_nested_collections_do_not_overflow_small_stack() {
+    use std::fmt::Write as _;
+
+    // Run on a small 128 KiB stack to guarantee the parser uses constant
+    // call-stack space regardless of nesting depth.
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            for depth in [250_usize, 1_000] {
+                // 1. Nested flow sequences: `[[[...0...]]]`
+                {
+                    let mut source = String::with_capacity(depth * 2 + 1);
+                    for _ in 0..depth {
+                        source.push('[');
+                    }
+                    source.push('0');
+                    for _ in 0..depth {
+                        source.push(']');
+                    }
+
+                    let allocator = Allocator::default();
+                    let root = parse(&allocator, &source);
+                    let mut cur = body(&root);
+                    for _ in 0..depth {
+                        let Content::FlowSequence(seq) = &cur.content else {
+                            panic!("expected flow sequence");
+                        };
+                        let FlowSequenceEntry::Item(next) = &seq.children[0] else {
+                            panic!("expected flow sequence item");
+                        };
+                        cur = next;
+                    }
+                    assert_eq!(cur.span.slice(&source), "0");
+                }
+
+                // 2. Nested flow mappings: `{a: {a: ...{a: 1}...}}`
+                {
+                    let mut source = String::with_capacity(depth * 5 + 1);
+                    for _ in 0..depth {
+                        source.push_str("{a: ");
+                    }
+                    source.push('1');
+                    for _ in 0..depth {
+                        source.push('}');
+                    }
+
+                    let allocator = Allocator::default();
+                    let root = parse(&allocator, &source);
+                    let mut cur = body(&root);
+                    for _ in 0..depth {
+                        let Content::FlowMapping(map) = &cur.content else {
+                            panic!("expected flow mapping");
+                        };
+                        cur = value_node(&map.children[0]);
+                    }
+                    assert_eq!(cur.span.slice(&source), "1");
+                }
+
+                // 3. Nested flow sequence implicit pairs: `[a: [a: ... 1 ...]]`
+                {
+                    let mut source = String::with_capacity(depth * 5 + 1);
+                    for _ in 0..depth {
+                        source.push_str("[a: ");
+                    }
+                    source.push('1');
+                    for _ in 0..depth {
+                        source.push(']');
+                    }
+
+                    let allocator = Allocator::default();
+                    let root = parse(&allocator, &source);
+                    let mut cur = body(&root);
+                    for _ in 0..depth {
+                        let Content::FlowSequence(seq) = &cur.content else {
+                            panic!("expected flow sequence");
+                        };
+                        let FlowSequenceEntry::Pair(pair) = &seq.children[0] else {
+                            panic!("expected flow sequence pair");
+                        };
+                        cur = value_node(pair);
+                    }
+                    assert_eq!(cur.span.slice(&source), "1");
+                }
+
+                // 4. Nested block sequences
+                {
+                    let mut source = String::new();
+                    for level in 0..depth {
+                        for _ in 0..level {
+                            source.push_str("  ");
+                        }
+                        source.push_str("-\n");
+                    }
+                    for _ in 0..depth {
+                        source.push_str("  ");
+                    }
+                    source.push_str("x\n");
+
+                    let allocator = Allocator::default();
+                    let root = parse(&allocator, &source);
+                    let mut cur = body(&root);
+                    for _ in 0..depth {
+                        let Content::Sequence(seq) = &cur.content else {
+                            panic!("expected block sequence");
+                        };
+                        cur = seq.children[0].content.as_deref().unwrap();
+                    }
+                    assert_eq!(cur.span.slice(&source), "x");
+                }
+
+                // 5. Nested block mappings
+                {
+                    let mut source = String::new();
+                    for level in 0..depth {
+                        for _ in 0..level {
+                            source.push_str("  ");
+                        }
+                        let _ = writeln!(source, "k{level}:");
+                    }
+                    for _ in 0..depth {
+                        source.push_str("  ");
+                    }
+                    source.push_str("v\n");
+
+                    let allocator = Allocator::default();
+                    let root = parse(&allocator, &source);
+                    let mut cur = body(&root);
+                    for _ in 0..depth {
+                        let Content::Mapping(map) = &cur.content else {
+                            panic!("expected block mapping");
+                        };
+                        cur = value_node(&map.children[0]);
+                    }
+                    assert_eq!(cur.span.slice(&source), "v");
+                }
+
+                // 6. Nested lone keys in flow mappings: `{{...{a}...}}`
+                {
+                    let mut source = String::with_capacity(depth * 2 + 1);
+                    for _ in 0..depth {
+                        source.push('{');
+                    }
+                    source.push('a');
+                    for _ in 0..depth {
+                        source.push('}');
+                    }
+
+                    let allocator = Allocator::default();
+                    let root = parse(&allocator, &source);
+                    let mut cur = body(&root);
+                    for _ in 0..depth {
+                        let Content::FlowMapping(map) = &cur.content else {
+                            panic!("expected flow mapping");
+                        };
+                        cur = map.children[0].key_content().unwrap();
+                    }
+                    assert_eq!(cur.span.slice(&source), "a");
+                }
+
+                // 7. Nested complex keys and values in flow mappings: `{[[...]] : [[...]]}`
+                {
+                    let mut source = String::with_capacity(depth * 4 + 8);
+                    source.push('{');
+                    for _ in 0..depth {
+                        source.push('[');
+                    }
+                    source.push('k');
+                    for _ in 0..depth {
+                        source.push(']');
+                    }
+                    source.push_str(": ");
+                    for _ in 0..depth {
+                        source.push('[');
+                    }
+                    source.push('v');
+                    for _ in 0..depth {
+                        source.push(']');
+                    }
+                    source.push('}');
+
+                    let allocator = Allocator::default();
+                    let root = parse(&allocator, &source);
+                    let Content::FlowMapping(map) = &body(&root).content else {
+                        panic!("expected flow mapping");
+                    };
+                    let mut key_cur = map.children[0].key_content().unwrap();
+                    let mut val_cur = value_node(&map.children[0]);
+                    for _ in 0..depth {
+                        let Content::FlowSequence(seq) = &key_cur.content else {
+                            panic!("expected flow sequence key");
+                        };
+                        let FlowSequenceEntry::Item(next) = &seq.children[0] else {
+                            panic!("expected flow sequence item");
+                        };
+                        key_cur = next;
+
+                        let Content::FlowSequence(seq) = &val_cur.content else {
+                            panic!("expected flow sequence value");
+                        };
+                        let FlowSequenceEntry::Item(next) = &seq.children[0] else {
+                            panic!("expected flow sequence item");
+                        };
+                        val_cur = next;
+                    }
+                    assert_eq!(key_cur.span.slice(&source), "k");
+                    assert_eq!(val_cur.span.slice(&source), "v");
+                }
+
+                // 8. Nested indentless sequences inside block mappings
+                {
+                    let mut source = String::new();
+                    for level in 0..depth {
+                        source.push_str("k:\n");
+                        for _ in 0..level {
+                            source.push_str("  ");
+                        }
+                        source.push_str("- ");
+                    }
+                    source.push_str("v\n");
+
+                    let allocator = Allocator::default();
+                    let root = parse(&allocator, &source);
+                    let mut cur = body(&root);
+                    for _ in 0..depth {
+                        let Content::Mapping(map) = &cur.content else {
+                            panic!("expected block mapping");
+                        };
+                        let Content::Sequence(seq) = &value_node(&map.children[0]).content else {
+                            panic!("expected indentless sequence");
+                        };
+                        cur = seq.children[0].content.as_deref().unwrap();
+                    }
+                    assert_eq!(cur.span.slice(&source), "v");
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

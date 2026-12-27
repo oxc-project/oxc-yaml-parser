@@ -25,7 +25,7 @@ The reference is what [yaml@2](https://github.com/eemeli/yaml) (Prettier's YAML 
 
 - `src/scanner.rs`: a port of libyaml's scanner by way of [saphyr](https://github.com/saphyr-rs/saphyr); its header lists the adaptations,
   and its core machinery is not "improved" without cross-checking against the yaml-test-suite.
-- `src/parser.rs`: recursive descent over the scanner's tokens, building the AST.
+- `src/parser.rs`: iterative explicit-stack parser over the scanner's tokens, building the AST.
 
 ## Testing
 
