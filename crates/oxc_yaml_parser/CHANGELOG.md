@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/oxc-project/oxc-yaml-parser/compare/oxc-yaml-parser-v0.0.10...oxc-yaml-parser-v0.0.11) - 2026-12-28
+
+### Other
+
+- *(parser)* keep the cached token path small and box nodes where they are built ([#74](https://github.com/oxc-project/oxc-yaml-parser/pull/74))
+
 ## [0.0.10](https://github.com/oxc-project/oxc-yaml-parser/compare/oxc-yaml-parser-v0.0.9...oxc-yaml-parser-v0.0.10) - 2026-12-24
 
 ### Fixed
