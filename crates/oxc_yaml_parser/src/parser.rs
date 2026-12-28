@@ -60,6 +60,11 @@ impl<'a> Parser<'a> {
         if let Some(t) = self.peeked.take() {
             return Ok(t);
         }
+        self.next_from_scanner()
+    }
+
+    /// Apart from `next` and `peek`, so that their cached path is small enough to inline.
+    fn next_from_scanner(&mut self) -> ParseResult<Token> {
         self.scanner.next_token()?.ok_or_else(|| {
             Error::point(ErrorKind::UnexpectedEof, self.source.len().saturating_sub(1))
         })
@@ -67,7 +72,7 @@ impl<'a> Parser<'a> {
 
     fn peek(&mut self) -> ParseResult<&Token> {
         if self.peeked.is_none() {
-            self.peeked = Some(self.next()?);
+            self.peeked = Some(self.next_from_scanner()?);
         }
         Ok(self.peeked.as_ref().unwrap())
     }
@@ -97,12 +102,7 @@ impl<'a> Parser<'a> {
         let kind = self.peek_kind()?;
         let starts =
             if allow_indentless { kind.starts_mapping_entry_node() } else { kind.starts_node() };
-        if starts {
-            let node = self.parse_node(allow_indentless)?;
-            Ok(Some(self.alloc(node)))
-        } else {
-            Ok(None)
-        }
+        if starts { Ok(Some(self.parse_node(allow_indentless)?)) } else { Ok(None) }
     }
 
     // -------------------------------------------------------------- documents
@@ -200,12 +200,12 @@ impl<'a> Parser<'a> {
 
     /// Parse a full node: properties, then the content they apply to.
     /// The node span covers both, so child spans always nest inside it.
-    fn parse_node(&mut self, allow_indentless: bool) -> ParseResult<Node<'a>> {
+    fn parse_node(&mut self, allow_indentless: bool) -> ParseResult<Box<'a, Node<'a>>> {
         let props = self.parse_props()?;
         let content = self.parse_content(&props, allow_indentless)?;
         let content_span = content.span();
         let span = Span::new(props.start().unwrap_or(content_span.start), content_span.end);
-        Ok(Node { span, props, content })
+        Ok(self.alloc(Node { span, props, content }))
     }
 
     /// `allow_indentless`: whether a bare `BlockEntry` after the props starts
@@ -439,7 +439,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     let node = self.parse_node(false)?;
-                    children.push(FlowSequenceEntry::Item(self.alloc(node)));
+                    children.push(FlowSequenceEntry::Item(node));
                 }
             }
             self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
@@ -471,11 +471,7 @@ impl<'a> Parser<'a> {
                     let span = node.span;
                     children.push(MappingItem {
                         span,
-                        key: Some(MappingKey {
-                            span,
-                            content: Some(self.alloc(node)),
-                            explicit: false,
-                        }),
+                        key: Some(MappingKey { span, content: Some(node), explicit: false }),
                         value: None,
                     });
                 }
