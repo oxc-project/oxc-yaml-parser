@@ -96,30 +96,6 @@ pub enum TokenKind {
     Scalar(ScalarStyle, Option<BlockHeaderIndex>),
 }
 
-impl TokenKind {
-    /// Whether a token of this kind can start a node (in any position).
-    pub(crate) fn starts_node(self) -> bool {
-        matches!(
-            self,
-            TokenKind::Scalar(..)
-                | TokenKind::Alias
-                | TokenKind::Anchor
-                | TokenKind::Tag
-                | TokenKind::FlowSequenceStart
-                | TokenKind::FlowMappingStart
-                | TokenKind::BlockSequenceStart
-                | TokenKind::BlockMappingStart
-        )
-    }
-
-    /// Whether a token of this kind can start a node in mapping key/value
-    /// position, where a bare `BlockEntry` (an indentless sequence) is also
-    /// allowed.
-    pub(crate) fn starts_mapping_entry_node(self) -> bool {
-        self.starts_node() || self == TokenKind::BlockEntry
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Token {
     pub kind: TokenKind,

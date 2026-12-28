@@ -8,7 +8,7 @@ use crate::{
     ast::*,
     error::{Error, ErrorKind},
     pos::Span,
-    scanner::{ScalarStyle, Scanner, Token, TokenKind},
+    scanner::{BlockHeaderIndex, ScalarStyle, Scanner, Token, TokenKind},
 };
 use oxc_allocator::{Allocator, Box, Vec};
 
@@ -19,48 +19,99 @@ pub struct Parser<'a> {
     source: &'a str,
     scanner: Scanner<'a>,
     peeked: Option<Token>,
-    frames: std::vec::Vec<Frame<'a>>,
+    frames: Vec<'a, ParentFrame<'a>>,
 }
 
-struct Frame<'a> {
-    props: Props,
-    start: Span,
-    kind: FrameKind<'a>,
+/// Lightweight descriptor for starting a new container frame without
+/// allocating or copying its child `Vec` until the loop switches to it.
+struct ContainerStart<'a> {
+    props: Option<Box<'a, Props>>,
+    start: u32,
+    kind: ContainerKind,
 }
 
-enum FrameKind<'a> {
-    Sequence { children: Vec<'a, SequenceItem<'a>>, indentless: bool, entry_start: u32 },
-    BlockMapping { children: Vec<'a, MappingItem<'a>>, pending: Option<MappingPending<'a>> },
-    FlowMapping { children: Vec<'a, MappingItem<'a>>, pending: FlowMappingPending<'a> },
-    FlowSequence { children: Vec<'a, FlowSequenceEntry<'a>>, pending: FlowSequencePending<'a> },
+#[derive(Clone, Copy)]
+enum ContainerKind {
+    Sequence,
+    IndentlessSequence,
+    BlockMapping,
+    FlowMapping,
+    FlowSequence,
 }
 
-enum MappingPending<'a> {
-    Key { key_start: u32, explicit: bool },
-    Value { key: Option<MappingKey<'a>>, value_start: u32 },
-}
-
-enum FlowMappingPending<'a> {
-    None,
-    Pair(MappingPending<'a>),
-    LoneNode,
-}
-
-enum FlowSequencePending<'a> {
-    None,
-    Item,
-    Pair { pair: MappingPending<'a>, implicit: bool },
-}
-
+/// Result of attempting to begin a node at the current cursor.
 enum OptionalNode<'a> {
     None,
-    Leaf(Node<'a>),
-    Container,
+    Leaf(Box<'a, Node<'a>>),
+    Container(ContainerStart<'a>),
 }
 
-enum MappingItemStep<'a> {
-    Done(MappingItem<'a>),
-    Pending(MappingPending<'a>),
+/// Result of parsing the key portion of a mapping entry after consuming `Key`.
+enum KeyStep<'a> {
+    Done(Option<MappingKey<'a>>),
+    Container(ContainerStart<'a>),
+}
+
+/// The active container currently being populated in the inner sibling loop.
+struct ActiveFrame<'a> {
+    props: Option<Box<'a, Props>>,
+    start: u32,
+    kind: ActiveKind<'a>,
+}
+
+enum ActiveKind<'a> {
+    Sequence { children: Vec<'a, SequenceItem<'a>>, indentless: bool },
+    BlockMapping { children: Vec<'a, MappingItem<'a>> },
+    FlowMapping { children: Vec<'a, MappingItem<'a>> },
+    FlowSequence { children: Vec<'a, FlowSequenceEntry<'a>> },
+}
+
+/// A suspended ancestor container waiting on [`Parser::frames`] for a child
+/// container to finish.
+struct ParentFrame<'a> {
+    props: Option<Box<'a, Props>>,
+    start: u32,
+    kind: ParentKind<'a>,
+}
+
+enum ParentKind<'a> {
+    Sequence {
+        children: Vec<'a, SequenceItem<'a>>,
+        entry_start: u32,
+        indentless: bool,
+    },
+    BlockMappingKey {
+        children: Vec<'a, MappingItem<'a>>,
+        key_start: u32,
+        explicit: bool,
+    },
+    BlockMappingValue {
+        children: Vec<'a, MappingItem<'a>>,
+    },
+    FlowMappingKey {
+        children: Vec<'a, MappingItem<'a>>,
+        key_start: u32,
+        explicit: bool,
+    },
+    FlowMappingValue {
+        children: Vec<'a, MappingItem<'a>>,
+    },
+    FlowMappingLoneNode {
+        children: Vec<'a, MappingItem<'a>>,
+    },
+    FlowSequenceItem {
+        children: Vec<'a, FlowSequenceEntry<'a>>,
+    },
+    FlowSequenceKey {
+        children: Vec<'a, FlowSequenceEntry<'a>>,
+        key_start: u32,
+        explicit: bool,
+        implicit: bool,
+    },
+    FlowSequenceValue {
+        children: Vec<'a, FlowSequenceEntry<'a>>,
+        implicit: bool,
+    },
 }
 
 impl<'a> Parser<'a> {
@@ -70,7 +121,7 @@ impl<'a> Parser<'a> {
             source,
             scanner: Scanner::new(allocator, source),
             peeked: None,
-            frames: std::vec::Vec::new(),
+            frames: Vec::new_in(&allocator),
         }
     }
 
@@ -90,7 +141,7 @@ impl<'a> Parser<'a> {
 
         let mut children = Vec::new_in(&self.allocator);
         loop {
-            if self.peek()?.kind == TokenKind::StreamEnd {
+            if self.peek_kind()? == TokenKind::StreamEnd {
                 break;
             }
             children.push(self.parse_document()?);
@@ -104,44 +155,57 @@ impl<'a> Parser<'a> {
 
     // ---------------------------------------------------------------- tokens
 
-    fn next(&mut self) -> ParseResult<Token> {
-        if let Some(t) = self.peeked.take() {
-            return Ok(t);
-        }
+    #[inline(never)]
+    fn next_from_scanner(&mut self) -> ParseResult<Token> {
         self.scanner.next_token()?.ok_or_else(|| {
             Error::point(ErrorKind::UnexpectedEof, self.source.len().saturating_sub(1))
         })
     }
 
+    #[inline]
+    fn next(&mut self) -> ParseResult<Token> {
+        if let Some(t) = self.peeked.take() {
+            return Ok(t);
+        }
+        self.next_from_scanner()
+    }
+
+    #[inline]
     fn peek(&mut self) -> ParseResult<&Token> {
         if self.peeked.is_none() {
-            self.peeked = Some(self.next()?);
+            let token = self.next_from_scanner()?;
+            self.peeked = Some(token);
         }
         Ok(self.peeked.as_ref().unwrap())
     }
 
+    #[inline]
     fn peek_kind(&mut self) -> ParseResult<TokenKind> {
         Ok(self.peek()?.kind)
     }
 
-    fn eat(&mut self, kind: TokenKind) -> ParseResult<Option<Token>> {
-        if self.peek()?.kind == kind {
-            return Ok(Some(self.next()?));
-        }
-        Ok(None)
+    /// Consume the already-peeked token (caller must have just inspected it).
+    #[inline]
+    fn take_peeked(&mut self) -> Token {
+        self.peeked.take().expect("peeked token must be present")
     }
 
+    #[inline]
+    fn eat(&mut self, kind: TokenKind) -> ParseResult<Option<Token>> {
+        if self.peek()?.kind == kind { Ok(self.peeked.take()) } else { Ok(None) }
+    }
+
+    #[inline]
     fn alloc<T>(&self, value: T) -> Box<'a, T> {
         Box::new_in(value, &self.allocator)
     }
 
     /// Parse a document body node if the next token can start one, else `None`.
     fn parse_optional_node(&mut self) -> ParseResult<Option<Box<'a, Node<'a>>>> {
-        if self.peek_kind()?.starts_node() {
-            let node = self.parse_node()?;
-            Ok(Some(self.alloc(node)))
-        } else {
-            Ok(None)
+        match self.begin_optional_node(false)? {
+            OptionalNode::None => Ok(None),
+            OptionalNode::Leaf(node) => Ok(Some(node)),
+            OptionalNode::Container(start) => self.parse_container(start).map(Some),
         }
     }
 
@@ -151,7 +215,7 @@ impl<'a> Parser<'a> {
         let head_start = self.peek()?.span.start;
         let mut directives = Vec::new_in(&self.allocator);
         while self.peek_kind()? == TokenKind::Directive {
-            let token = self.next()?;
+            let token = self.take_peeked();
             directives.push(self.build_directive(token));
         }
         let head_end = directives.last().map_or(head_start, |d: &Directive<'a>| d.span.end);
@@ -214,19 +278,21 @@ impl<'a> Parser<'a> {
 
     // ------------------------------------------------------------------ nodes
 
+    #[cold]
+    #[inline(never)]
     fn parse_props(&mut self) -> ParseResult<Props> {
         let mut props = Props { anchor: None, tag: None };
         loop {
             match self.peek_kind()? {
                 TokenKind::Anchor => {
-                    let token = self.next()?;
+                    let token = self.take_peeked();
                     if props.anchor.is_some() {
                         return Err(Error::new(ErrorKind::DuplicatedNodeProperty, token.span));
                     }
                     props.anchor = Some(Anchor { span: token.span });
                 }
                 TokenKind::Tag => {
-                    let token = self.next()?;
+                    let token = self.take_peeked();
                     if props.tag.is_some() {
                         return Err(Error::new(ErrorKind::DuplicatedNodeProperty, token.span));
                     }
@@ -238,179 +304,162 @@ impl<'a> Parser<'a> {
         Ok(props)
     }
 
-    /// Parse a full node: properties, then the content they apply to.
-    /// The node span covers both, so child spans always nest inside it.
-    ///
-    /// Runs iteratively over an explicit container stack so arbitrarily deep
-    /// nesting uses constant call-stack space.
-    fn parse_node(&mut self) -> ParseResult<Node<'a>> {
-        debug_assert!(self.frames.is_empty());
-        let mut next_frame = None;
-        if let Some(node) = self.begin_node(false, &mut next_frame)? {
-            return Ok(node);
-        }
-
-        let mut frames = std::mem::take(&mut self.frames);
-        frames.push(next_frame.take().unwrap());
-
-        let result = loop {
-            let Some(span) = self.step_frame(frames.last_mut().unwrap(), &mut next_frame)? else {
-                frames.push(next_frame.take().unwrap());
-                continue;
-            };
-
-            let frame = frames.pop().unwrap();
-            let completed = self.finish_frame(frame, span);
-
-            let Some(parent) = frames.last_mut() else {
-                break completed;
-            };
-            if self.deliver_to_frame(parent, completed, &mut next_frame)? {
-                frames.push(next_frame.take().unwrap());
-            }
-        };
-
-        self.frames = frames;
-        Ok(result)
-    }
-
     /// Start parsing a node if the next token can start one, else `None`.
-    /// `allow_indentless` also accepts a bare `BlockEntry`
-    /// (an indentless sequence — only valid in mapping key/value position).
-    fn begin_optional_node(
-        &mut self,
-        allow_indentless: bool,
-        next_frame: &mut Option<Frame<'a>>,
-    ) -> ParseResult<OptionalNode<'a>> {
-        let kind = self.peek_kind()?;
-        let starts =
-            if allow_indentless { kind.starts_mapping_entry_node() } else { kind.starts_node() };
-        if !starts {
-            return Ok(OptionalNode::None);
-        }
-        match self.begin_node(allow_indentless, next_frame)? {
-            Some(node) => Ok(OptionalNode::Leaf(node)),
-            None => Ok(OptionalNode::Container),
+    ///
+    /// `allow_indentless`: whether a bare `BlockEntry` starts an indentless
+    /// sequence. Only mapping key/value position allows one (YAML `seq-spaces`);
+    /// in sequence-item position `- !!tag\n- next` is an empty tagged node
+    /// followed by the parent's next entry.
+    fn begin_optional_node(&mut self, allow_indentless: bool) -> ParseResult<OptionalNode<'a>> {
+        let token = *self.peek()?;
+        match token.kind {
+            TokenKind::Scalar(ScalarStyle::Plain, _) => {
+                self.peeked = None;
+                let content = Content::Plain(
+                    self.alloc(Plain { span: token.span, multiline: token.multiline }),
+                );
+                Ok(OptionalNode::Leaf(self.alloc(Node {
+                    span: token.span,
+                    props: Props { anchor: None, tag: None },
+                    content,
+                })))
+            }
+            TokenKind::Scalar(style, header_index) => {
+                self.peeked = None;
+                let content = self.build_scalar(style, header_index, token.span, token.multiline);
+                Ok(OptionalNode::Leaf(self.alloc(Node {
+                    span: token.span,
+                    props: Props { anchor: None, tag: None },
+                    content,
+                })))
+            }
+            TokenKind::BlockMappingStart => {
+                self.peeked = None;
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: None,
+                    start: token.span.start,
+                    kind: ContainerKind::BlockMapping,
+                }))
+            }
+            TokenKind::BlockSequenceStart => {
+                self.peeked = None;
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: None,
+                    start: token.span.start,
+                    kind: ContainerKind::Sequence,
+                }))
+            }
+            // A `BlockEntry` with no preceding `BlockSequenceStart` is an
+            // indentless sequence (a sequence at the same indentation as its
+            // parent mapping key: `key:\n- a`).
+            TokenKind::BlockEntry if allow_indentless => {
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: None,
+                    start: token.span.start,
+                    kind: ContainerKind::IndentlessSequence,
+                }))
+            }
+            TokenKind::FlowSequenceStart => {
+                self.peeked = None;
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: None,
+                    start: token.span.start,
+                    kind: ContainerKind::FlowSequence,
+                }))
+            }
+            TokenKind::FlowMappingStart => {
+                self.peeked = None;
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: None,
+                    start: token.span.start,
+                    kind: ContainerKind::FlowMapping,
+                }))
+            }
+            TokenKind::Alias => {
+                self.peeked = None;
+                let content = Content::Alias(self.alloc(Alias { span: token.span }));
+                Ok(OptionalNode::Leaf(self.alloc(Node {
+                    span: token.span,
+                    props: Props { anchor: None, tag: None },
+                    content,
+                })))
+            }
+            TokenKind::Anchor | TokenKind::Tag => self.begin_node_with_props(allow_indentless),
+            _ => Ok(OptionalNode::None),
         }
     }
 
-    /// Parse a node's properties and either complete a leaf node inline
-    /// (`Ok(Some(node))`) or store a container [`Frame`] in `next_frame`
-    /// (`Ok(None)`).
-    ///
-    /// `allow_indentless`: whether a bare `BlockEntry` after the props starts
-    /// an indentless sequence. Only mapping key/value position allows one
-    /// (YAML `seq-spaces`); in sequence-item position `- !!tag\n- next` is an
-    /// empty tagged node followed by the parent's next entry.
-    fn begin_node(
-        &mut self,
-        allow_indentless: bool,
-        next_frame: &mut Option<Frame<'a>>,
-    ) -> ParseResult<Option<Node<'a>>> {
+    #[cold]
+    #[inline(never)]
+    fn begin_node_with_props(&mut self, allow_indentless: bool) -> ParseResult<OptionalNode<'a>> {
         let props = self.parse_props()?;
         let token = *self.peek()?;
         match token.kind {
             TokenKind::Alias => {
-                self.next()?;
-                if props.anchor.is_some() || props.tag.is_some() {
-                    return Err(Error::new(ErrorKind::DuplicatedNodeProperty, token.span));
-                }
-                let content = Content::Alias(self.alloc(Alias { span: token.span }));
-                Ok(Some(finish_node(props, content)))
+                self.peeked = None;
+                Err(Error::new(ErrorKind::DuplicatedNodeProperty, token.span))
             }
             TokenKind::Scalar(style, header_index) => {
-                self.next()?;
+                self.peeked = None;
                 let content = self.build_scalar(style, header_index, token.span, token.multiline);
-                Ok(Some(finish_node(props, content)))
+                Ok(OptionalNode::Leaf(self.alloc(finish_node(props, content))))
             }
             TokenKind::FlowSequenceStart => {
-                let start_token = self.next()?;
-                *next_frame = Some(Frame {
-                    props,
-                    start: start_token.span,
-                    kind: FrameKind::FlowSequence {
-                        children: Vec::new_in(&self.allocator),
-                        pending: FlowSequencePending::None,
-                    },
-                });
-                Ok(None)
+                self.peeked = None;
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: Some(self.alloc(props)),
+                    start: token.span.start,
+                    kind: ContainerKind::FlowSequence,
+                }))
             }
             TokenKind::FlowMappingStart => {
-                let start_token = self.next()?;
-                *next_frame = Some(Frame {
-                    props,
-                    start: start_token.span,
-                    kind: FrameKind::FlowMapping {
-                        children: Vec::new_in(&self.allocator),
-                        pending: FlowMappingPending::None,
-                    },
-                });
-                Ok(None)
+                self.peeked = None;
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: Some(self.alloc(props)),
+                    start: token.span.start,
+                    kind: ContainerKind::FlowMapping,
+                }))
             }
             TokenKind::BlockSequenceStart => {
-                let start_token = self.next()?;
-                *next_frame = Some(Frame {
-                    props,
-                    start: start_token.span,
-                    kind: FrameKind::Sequence {
-                        children: Vec::new_in(&self.allocator),
-                        indentless: false,
-                        entry_start: 0,
-                    },
-                });
-                Ok(None)
+                self.peeked = None;
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: Some(self.alloc(props)),
+                    start: token.span.start,
+                    kind: ContainerKind::Sequence,
+                }))
             }
             TokenKind::BlockMappingStart => {
-                let start_token = self.next()?;
-                *next_frame = Some(Frame {
-                    props,
-                    start: start_token.span,
-                    kind: FrameKind::BlockMapping {
-                        children: Vec::new_in(&self.allocator),
-                        pending: None,
-                    },
-                });
-                Ok(None)
+                self.peeked = None;
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: Some(self.alloc(props)),
+                    start: token.span.start,
+                    kind: ContainerKind::BlockMapping,
+                }))
             }
-            // A `BlockEntry` with no preceding `BlockSequenceStart` is an
-            // indentless sequence (a sequence at the same indentation as its
-            // parent mapping key: `key:\n- a`). Outside key/value position it
-            // falls through to the empty-node synthesis below.
             TokenKind::BlockEntry if allow_indentless => {
-                *next_frame = Some(Frame {
-                    props,
-                    start: Span::empty(token.span.start),
-                    kind: FrameKind::Sequence {
-                        children: Vec::new_in(&self.allocator),
-                        indentless: true,
-                        entry_start: 0,
-                    },
-                });
-                Ok(None)
+                Ok(OptionalNode::Container(ContainerStart {
+                    props: Some(self.alloc(props)),
+                    start: token.span.start,
+                    kind: ContainerKind::IndentlessSequence,
+                }))
             }
             _ => {
                 // Properties with no following content (e.g. `!!str : v`):
                 // synthesize an empty plain scalar carrying the properties.
-                if props.anchor.is_some() || props.tag.is_some() {
-                    let at = props
-                        .anchor
-                        .map(|a| a.span.end)
-                        .max(props.tag.map(|t| t.span.end))
-                        .unwrap();
-                    let content = Content::Plain(
-                        self.alloc(Plain { span: Span::empty(at), multiline: false }),
-                    );
-                    return Ok(Some(finish_node(props, content)));
-                }
-                Err(Error::new(ErrorKind::ExpectedNode, token.span))
+                let at =
+                    props.anchor.map(|a| a.span.end).max(props.tag.map(|t| t.span.end)).unwrap();
+                let content =
+                    Content::Plain(self.alloc(Plain { span: Span::empty(at), multiline: false }));
+                Ok(OptionalNode::Leaf(self.alloc(finish_node(props, content))))
             }
         }
     }
 
+    #[inline]
     fn build_scalar(
         &self,
         style: ScalarStyle,
-        header_index: Option<crate::scanner::BlockHeaderIndex>,
+        header_index: Option<BlockHeaderIndex>,
         span: Span,
         multiline: bool,
     ) -> Content<'a> {
@@ -423,395 +472,658 @@ impl<'a> Parser<'a> {
                 Content::QuoteDouble(self.alloc(QuoteDouble { span, multiline }))
             }
             ScalarStyle::Literal | ScalarStyle::Folded => {
-                let index = header_index.expect("block scalar token must carry a header index");
-                let header = self.scanner.block_headers[index.get()];
-                let node = BlockScalar {
-                    span,
-                    chomping: header.chomping,
-                    indent: header.indent,
-                    content_indent: header.content_indent,
-                    content_start: header.content_start,
-                    content_end: header.content_end,
-                };
-                if style == ScalarStyle::Literal {
-                    Content::BlockLiteral(self.alloc(node))
-                } else {
-                    Content::BlockFolded(self.alloc(node))
-                }
+                self.build_block_scalar(style, header_index, span)
             }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_block_scalar(
+        &self,
+        style: ScalarStyle,
+        header_index: Option<BlockHeaderIndex>,
+        span: Span,
+    ) -> Content<'a> {
+        let index = header_index.expect("block scalar token must carry a header index");
+        let header = self.scanner.block_headers[index.get()];
+        let node = BlockScalar {
+            span,
+            chomping: header.chomping,
+            indent: header.indent,
+            content_indent: header.content_indent,
+            content_start: header.content_start,
+            content_end: header.content_end,
+        };
+        if style == ScalarStyle::Literal {
+            Content::BlockLiteral(self.alloc(node))
+        } else {
+            Content::BlockFolded(self.alloc(node))
         }
     }
 
     // ------------------------------------------------------------- containers
 
-    /// Advance the container on top of the stack until it either finishes
-    /// (`Ok(Some(span))`) or descends into a nested container stored in
-    /// `next_frame` (`Ok(None)`).
-    fn step_frame(
-        &mut self,
-        frame: &mut Frame<'a>,
-        next_frame: &mut Option<Frame<'a>>,
-    ) -> ParseResult<Option<Span>> {
-        let start = frame.start;
-        match &mut frame.kind {
-            FrameKind::Sequence { children, indentless, entry_start } => loop {
-                match self.peek_kind()? {
-                    TokenKind::BlockEnd if !*indentless => {
-                        self.next()?;
-                        return Ok(Some(container_span(start, children.first(), children.last())));
-                    }
-                    TokenKind::BlockEntry => {
-                        let entry_token = self.next()?;
-                        match self.begin_optional_node(false, next_frame)? {
-                            OptionalNode::None => {
-                                children
-                                    .push(SequenceItem { span: entry_token.span, content: None });
-                            }
-                            OptionalNode::Leaf(node) => {
-                                children.push(SequenceItem {
-                                    span: Span::new(entry_token.span.start, node.span.end),
-                                    content: Some(self.alloc(node)),
-                                });
-                            }
-                            OptionalNode::Container => {
-                                *entry_start = entry_token.span.start;
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    _ if *indentless => {
-                        return Ok(Some(container_span(start, children.first(), children.last())));
-                    }
-                    _ => {
-                        let span = self.peek()?.span;
-                        return Err(Error::new(
-                            ErrorKind::UnexpectedToken("token in sequence"),
-                            span,
-                        ));
-                    }
-                }
-            },
-            FrameKind::BlockMapping { children, pending } => loop {
-                match self.peek_kind()? {
-                    TokenKind::BlockEnd => {
-                        self.next()?;
-                        return Ok(Some(container_span(start, children.first(), children.last())));
-                    }
-                    TokenKind::Key | TokenKind::Value => {
-                        match self.begin_mapping_item(next_frame)? {
-                            MappingItemStep::Done(item) => children.push(item),
-                            MappingItemStep::Pending(pair) => {
-                                *pending = Some(pair);
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    _ => {
-                        let span = self.peek()?.span;
-                        return Err(Error::new(
-                            ErrorKind::UnexpectedToken("token in mapping"),
-                            span,
-                        ));
-                    }
-                }
-            },
-            FrameKind::FlowMapping { children, pending } => loop {
-                match self.peek_kind()? {
-                    TokenKind::FlowMappingEnd => {
-                        let end_token = self.next()?;
-                        let span = if end_token.synthesized {
-                            // Synthesized end of an implicit mapping.
-                            container_span(start, children.first(), children.last())
-                        } else {
-                            Span::new(start.start, end_token.span.end)
-                        };
-                        return Ok(Some(span));
-                    }
-                    TokenKind::Key | TokenKind::Value => {
-                        match self.begin_mapping_item(next_frame)? {
-                            MappingItemStep::Done(item) => {
-                                children.push(item);
-                                self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
-                            }
-                            MappingItemStep::Pending(pair) => {
-                                *pending = FlowMappingPending::Pair(pair);
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    kind if kind.starts_node() => {
-                        // A lone node in a flow mapping: `{a}` = `{a: null}`.
-                        if let Some(node) = self.begin_node(false, next_frame)? {
-                            children.push(self.build_lone_mapping_item(node));
-                            self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
-                        } else {
-                            *pending = FlowMappingPending::LoneNode;
-                            return Ok(None);
-                        }
-                    }
-                    _ => {
-                        let span = self.peek()?.span;
-                        return Err(Error::new(
-                            ErrorKind::UnexpectedToken("token in flow mapping"),
-                            span,
-                        ));
-                    }
-                }
-            },
-            FrameKind::FlowSequence { children, pending } => loop {
-                match self.peek_kind()? {
-                    TokenKind::FlowSequenceEnd => {
-                        let end_token = self.next()?;
-                        return Ok(Some(Span::new(start.start, end_token.span.end)));
-                    }
-                    TokenKind::Key => {
-                        // An explicit pair (`[? a: b]`).
-                        match self.begin_mapping_item(next_frame)? {
-                            MappingItemStep::Done(item) => {
-                                children.push(FlowSequenceEntry::Pair(self.alloc(item)));
-                                self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
-                            }
-                            MappingItemStep::Pending(pair) => {
-                                *pending = FlowSequencePending::Pair { pair, implicit: false };
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    // An implicit single pair (`[a: b]`) is surfaced by the
-                    // scanner as a synthesized `FlowMappingStart` wrapper.
-                    TokenKind::FlowMappingStart if self.peek()?.synthesized => {
-                        self.next()?;
-                        match self.begin_mapping_item(next_frame)? {
-                            MappingItemStep::Done(item) => {
-                                if self.eat(TokenKind::FlowMappingEnd)?.is_none() {
-                                    return Err(self.flow_separator_error()?);
-                                }
-                                children.push(FlowSequenceEntry::Pair(self.alloc(item)));
-                                self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
-                            }
-                            MappingItemStep::Pending(pair) => {
-                                *pending = FlowSequencePending::Pair { pair, implicit: true };
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(node) = self.begin_node(false, next_frame)? {
-                            children.push(FlowSequenceEntry::Item(self.alloc(node)));
-                            self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
-                        } else {
-                            *pending = FlowSequencePending::Item;
-                            return Ok(None);
-                        }
-                    }
-                }
-            },
-        }
-    }
-
-    /// Wrap a completed container [`Frame`] and its computed span into a [`Node`].
-    fn finish_frame(&self, frame: Frame<'a>, span: Span) -> Node<'a> {
-        let content = match frame.kind {
-            FrameKind::Sequence { children, .. } => {
-                Content::Sequence(self.alloc(Sequence { span, children }))
+    fn start_frame(&self, start: ContainerStart<'a>) -> ActiveFrame<'a> {
+        let kind = match start.kind {
+            ContainerKind::Sequence => {
+                ActiveKind::Sequence { children: Vec::new_in(&self.allocator), indentless: false }
             }
-            FrameKind::BlockMapping { children, .. } => {
-                Content::Mapping(self.alloc(Mapping { span, children }))
+            ContainerKind::IndentlessSequence => {
+                ActiveKind::Sequence { children: Vec::new_in(&self.allocator), indentless: true }
             }
-            FrameKind::FlowMapping { children, .. } => {
-                Content::FlowMapping(self.alloc(FlowMapping { span, children }))
+            ContainerKind::BlockMapping => {
+                ActiveKind::BlockMapping { children: Vec::new_in(&self.allocator) }
             }
-            FrameKind::FlowSequence { children, .. } => {
-                Content::FlowSequence(self.alloc(FlowSequence { span, children }))
+            ContainerKind::FlowMapping => {
+                ActiveKind::FlowMapping { children: Vec::new_in(&self.allocator) }
+            }
+            ContainerKind::FlowSequence => {
+                ActiveKind::FlowSequence { children: Vec::new_in(&self.allocator) }
             }
         };
-        finish_node(frame.props, content)
+        ActiveFrame { props: start.props, start: start.start, kind }
     }
 
-    /// Deliver a completed child [`Node`] to its waiting parent [`Frame`].
-    /// Returns `Ok(true)` when resuming a mapping key immediately descends
-    /// into a container value stored in `next_frame`.
-    fn deliver_to_frame(
+    #[inline]
+    fn finish_frame_node(
+        &self,
+        props: Option<Box<'a, Props>>,
+        content_span: Span,
+        content: Content<'a>,
+    ) -> Box<'a, Node<'a>> {
+        let (span, props) = match props {
+            Some(props) => {
+                let props = *props;
+                (Span::new(props.start().unwrap_or(content_span.start), content_span.end), props)
+            }
+            None => (content_span, Props { anchor: None, tag: None }),
+        };
+        self.alloc(Node { span, props, content })
+    }
+
+    /// Parse a container node iteratively over [`Parser::frames`] so
+    /// arbitrarily deep nesting uses constant call-stack space.
+    fn parse_container(&mut self, root: ContainerStart<'a>) -> ParseResult<Box<'a, Node<'a>>> {
+        let mut frames = std::mem::replace(&mut self.frames, Vec::new_in(&self.allocator));
+        debug_assert!(frames.is_empty());
+
+        let result = self.run_container_loop(root, &mut frames);
+        frames.clear();
+        self.frames = frames;
+        result
+    }
+
+    fn run_container_loop(
         &mut self,
-        parent: &mut Frame<'a>,
-        node: Node<'a>,
-        next_frame: &mut Option<Frame<'a>>,
-    ) -> ParseResult<bool> {
-        match &mut parent.kind {
-            FrameKind::Sequence { children, entry_start, .. } => {
-                children.push(SequenceItem {
-                    span: Span::new(*entry_start, node.span.end),
-                    content: Some(self.alloc(node)),
-                });
-                Ok(false)
-            }
-            FrameKind::BlockMapping { children, pending } => {
-                let pair = pending.take().expect("block mapping frame must have a pending child");
-                match self.resume_mapping_pending(pair, node, next_frame)? {
-                    MappingItemStep::Done(item) => {
-                        children.push(item);
-                        Ok(false)
-                    }
-                    MappingItemStep::Pending(next_pair) => {
-                        *pending = Some(next_pair);
-                        Ok(true)
-                    }
-                }
-            }
-            FrameKind::FlowMapping { children, pending } => {
-                match std::mem::replace(pending, FlowMappingPending::None) {
-                    FlowMappingPending::Pair(pair) => {
-                        match self.resume_mapping_pending(pair, node, next_frame)? {
-                            MappingItemStep::Done(item) => {
-                                children.push(item);
-                                self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
-                                Ok(false)
-                            }
-                            MappingItemStep::Pending(next_pair) => {
-                                *pending = FlowMappingPending::Pair(next_pair);
-                                Ok(true)
-                            }
+        root: ContainerStart<'a>,
+        frames: &mut Vec<'a, ParentFrame<'a>>,
+    ) -> ParseResult<Box<'a, Node<'a>>> {
+        let mut current = self.start_frame(root);
+
+        'outer: loop {
+            let completed = match current.kind {
+                ActiveKind::Sequence { mut children, indentless } => loop {
+                    match self.peek_kind()? {
+                        TokenKind::BlockEnd if !indentless => {
+                            self.peeked = None;
+                            let span =
+                                container_span(current.start, children.first(), children.last());
+                            break self.finish_frame_node(
+                                current.props,
+                                span,
+                                Content::Sequence(self.alloc(Sequence { span, children })),
+                            );
                         }
-                    }
-                    FlowMappingPending::LoneNode => {
-                        children.push(self.build_lone_mapping_item(node));
-                        self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
-                        Ok(false)
-                    }
-                    FlowMappingPending::None => {
-                        unreachable!("flow mapping frame must have a pending child")
-                    }
-                }
-            }
-            FrameKind::FlowSequence { children, pending } => {
-                match std::mem::replace(pending, FlowSequencePending::None) {
-                    FlowSequencePending::Item => {
-                        children.push(FlowSequenceEntry::Item(self.alloc(node)));
-                        self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
-                        Ok(false)
-                    }
-                    FlowSequencePending::Pair { pair, implicit } => {
-                        match self.resume_mapping_pending(pair, node, next_frame)? {
-                            MappingItemStep::Done(item) => {
-                                if implicit && self.eat(TokenKind::FlowMappingEnd)?.is_none() {
-                                    return Err(self.flow_separator_error()?);
+                        TokenKind::BlockEntry => {
+                            let entry_token = self.take_peeked();
+                            match self.begin_optional_node(false)? {
+                                OptionalNode::None => {
+                                    children.push(SequenceItem {
+                                        span: entry_token.span,
+                                        content: None,
+                                    });
                                 }
-                                children.push(FlowSequenceEntry::Pair(self.alloc(item)));
-                                self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
-                                Ok(false)
-                            }
-                            MappingItemStep::Pending(next_pair) => {
-                                *pending = FlowSequencePending::Pair { pair: next_pair, implicit };
-                                Ok(true)
+                                OptionalNode::Leaf(node) => {
+                                    children.push(SequenceItem {
+                                        span: Span::new(entry_token.span.start, node.span.end),
+                                        content: Some(node),
+                                    });
+                                }
+                                OptionalNode::Container(child) => {
+                                    frames.push(ParentFrame {
+                                        props: current.props,
+                                        start: current.start,
+                                        kind: ParentKind::Sequence {
+                                            children,
+                                            entry_start: entry_token.span.start,
+                                            indentless,
+                                        },
+                                    });
+                                    current = self.start_frame(child);
+                                    continue 'outer;
+                                }
                             }
                         }
+                        _ if indentless => {
+                            let span =
+                                container_span(current.start, children.first(), children.last());
+                            break self.finish_frame_node(
+                                current.props,
+                                span,
+                                Content::Sequence(self.alloc(Sequence { span, children })),
+                            );
+                        }
+                        _ => return Err(self.unexpected_token_error("token in sequence")),
                     }
-                    FlowSequencePending::None => {
-                        unreachable!("flow sequence frame must have a pending child")
+                },
+                ActiveKind::BlockMapping { mut children } => loop {
+                    match self.peek_kind()? {
+                        TokenKind::BlockEnd => {
+                            self.peeked = None;
+                            let span =
+                                container_span(current.start, children.first(), children.last());
+                            break self.finish_frame_node(
+                                current.props,
+                                span,
+                                Content::Mapping(self.alloc(Mapping { span, children })),
+                            );
+                        }
+                        TokenKind::Key => {
+                            let key_token = self.take_peeked();
+                            let key = match self.parse_mapping_key(key_token)? {
+                                KeyStep::Done(key) => key,
+                                KeyStep::Container(child) => {
+                                    frames.push(ParentFrame {
+                                        props: current.props,
+                                        start: current.start,
+                                        kind: ParentKind::BlockMappingKey {
+                                            children,
+                                            key_start: key_token.span.start,
+                                            explicit: !key_token.synthesized,
+                                        },
+                                    });
+                                    current = self.start_frame(child);
+                                    continue 'outer;
+                                }
+                            };
+                            if let Some(child) = self.parse_mapping_value_into(
+                                &mut children,
+                                key,
+                                Some(key_token.span.start),
+                            )? {
+                                frames.push(ParentFrame {
+                                    props: current.props,
+                                    start: current.start,
+                                    kind: ParentKind::BlockMappingValue { children },
+                                });
+                                current = self.start_frame(child);
+                                continue 'outer;
+                            }
+                        }
+                        TokenKind::Value => {
+                            let value_token = self.take_peeked();
+                            if let Some(child) =
+                                self.parse_value_after_token_into(&mut children, None, value_token)?
+                            {
+                                frames.push(ParentFrame {
+                                    props: current.props,
+                                    start: current.start,
+                                    kind: ParentKind::BlockMappingValue { children },
+                                });
+                                current = self.start_frame(child);
+                                continue 'outer;
+                            }
+                        }
+                        _ => return Err(self.unexpected_token_error("token in mapping")),
+                    }
+                },
+                ActiveKind::FlowMapping { mut children } => loop {
+                    match self.peek_kind()? {
+                        TokenKind::FlowMappingEnd => {
+                            let end_token = self.take_peeked();
+                            let span = if end_token.synthesized {
+                                // Synthesized end of an implicit mapping.
+                                container_span(current.start, children.first(), children.last())
+                            } else {
+                                Span::new(current.start, end_token.span.end)
+                            };
+                            break self.finish_frame_node(
+                                current.props,
+                                span,
+                                Content::FlowMapping(self.alloc(FlowMapping { span, children })),
+                            );
+                        }
+                        TokenKind::Key => {
+                            let key_token = self.take_peeked();
+                            let key = match self.parse_mapping_key(key_token)? {
+                                KeyStep::Done(key) => key,
+                                KeyStep::Container(child) => {
+                                    frames.push(ParentFrame {
+                                        props: current.props,
+                                        start: current.start,
+                                        kind: ParentKind::FlowMappingKey {
+                                            children,
+                                            key_start: key_token.span.start,
+                                            explicit: !key_token.synthesized,
+                                        },
+                                    });
+                                    current = self.start_frame(child);
+                                    continue 'outer;
+                                }
+                            };
+                            if let Some(child) = self.parse_mapping_value_into(
+                                &mut children,
+                                key,
+                                Some(key_token.span.start),
+                            )? {
+                                frames.push(ParentFrame {
+                                    props: current.props,
+                                    start: current.start,
+                                    kind: ParentKind::FlowMappingValue { children },
+                                });
+                                current = self.start_frame(child);
+                                continue 'outer;
+                            }
+                            self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
+                        }
+                        TokenKind::Value => {
+                            let value_token = self.take_peeked();
+                            if let Some(child) =
+                                self.parse_value_after_token_into(&mut children, None, value_token)?
+                            {
+                                frames.push(ParentFrame {
+                                    props: current.props,
+                                    start: current.start,
+                                    kind: ParentKind::FlowMappingValue { children },
+                                });
+                                current = self.start_frame(child);
+                                continue 'outer;
+                            }
+                            self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
+                        }
+                        _ => match self.begin_optional_node(false)? {
+                            // A lone node in a flow mapping: `{a}` = `{a: null}`.
+                            OptionalNode::Leaf(node) => {
+                                children.push(build_lone_mapping_item(node));
+                                self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
+                            }
+                            OptionalNode::Container(child) => {
+                                frames.push(ParentFrame {
+                                    props: current.props,
+                                    start: current.start,
+                                    kind: ParentKind::FlowMappingLoneNode { children },
+                                });
+                                current = self.start_frame(child);
+                                continue 'outer;
+                            }
+                            OptionalNode::None => {
+                                return Err(self.unexpected_token_error("token in flow mapping"));
+                            }
+                        },
+                    }
+                },
+                ActiveKind::FlowSequence { mut children } => loop {
+                    match self.peek_kind()? {
+                        TokenKind::FlowSequenceEnd => {
+                            let end_token = self.take_peeked();
+                            let span = Span::new(current.start, end_token.span.end);
+                            break self.finish_frame_node(
+                                current.props,
+                                span,
+                                Content::FlowSequence(self.alloc(FlowSequence { span, children })),
+                            );
+                        }
+                        TokenKind::Key => {
+                            // An explicit pair (`[? a: b]`).
+                            let key_token = self.take_peeked();
+                            let key = match self.parse_mapping_key(key_token)? {
+                                KeyStep::Done(key) => key,
+                                KeyStep::Container(child) => {
+                                    frames.push(ParentFrame {
+                                        props: current.props,
+                                        start: current.start,
+                                        kind: ParentKind::FlowSequenceKey {
+                                            children,
+                                            key_start: key_token.span.start,
+                                            explicit: !key_token.synthesized,
+                                            implicit: false,
+                                        },
+                                    });
+                                    current = self.start_frame(child);
+                                    continue 'outer;
+                                }
+                            };
+                            if let Some(child) = self.parse_flow_seq_pair_value_into(
+                                &mut children,
+                                key,
+                                Some(key_token.span.start),
+                            )? {
+                                frames.push(ParentFrame {
+                                    props: current.props,
+                                    start: current.start,
+                                    kind: ParentKind::FlowSequenceValue {
+                                        children,
+                                        implicit: false,
+                                    },
+                                });
+                                current = self.start_frame(child);
+                                continue 'outer;
+                            }
+                            self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
+                        }
+                        // An implicit single pair (`[a: b]`) is surfaced by the
+                        // scanner as a synthesized `FlowMappingStart` wrapper.
+                        TokenKind::FlowMappingStart if self.peek()?.synthesized => {
+                            self.peeked = None;
+                            let key_token = self.eat(TokenKind::Key)?;
+                            let key = if let Some(key_token) = key_token {
+                                match self.parse_mapping_key(key_token)? {
+                                    KeyStep::Done(key) => key,
+                                    KeyStep::Container(child) => {
+                                        frames.push(ParentFrame {
+                                            props: current.props,
+                                            start: current.start,
+                                            kind: ParentKind::FlowSequenceKey {
+                                                children,
+                                                key_start: key_token.span.start,
+                                                explicit: !key_token.synthesized,
+                                                implicit: true,
+                                            },
+                                        });
+                                        current = self.start_frame(child);
+                                        continue 'outer;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(child) = self.parse_flow_seq_pair_value_into(
+                                &mut children,
+                                key,
+                                key_token.map(|t| t.span.start),
+                            )? {
+                                frames.push(ParentFrame {
+                                    props: current.props,
+                                    start: current.start,
+                                    kind: ParentKind::FlowSequenceValue {
+                                        children,
+                                        implicit: true,
+                                    },
+                                });
+                                current = self.start_frame(child);
+                                continue 'outer;
+                            }
+                            if self.eat(TokenKind::FlowMappingEnd)?.is_none() {
+                                return Err(self.flow_separator_error()?);
+                            }
+                            self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
+                        }
+                        _ => match self.begin_optional_node(false)? {
+                            OptionalNode::Leaf(node) => {
+                                children.push(FlowSequenceEntry::Item(node));
+                                self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
+                            }
+                            OptionalNode::Container(child) => {
+                                frames.push(ParentFrame {
+                                    props: current.props,
+                                    start: current.start,
+                                    kind: ParentKind::FlowSequenceItem { children },
+                                });
+                                current = self.start_frame(child);
+                                continue 'outer;
+                            }
+                            OptionalNode::None => {
+                                return Err(self.expected_node_error());
+                            }
+                        },
+                    }
+                },
+            };
+
+            let Some(parent) = frames.pop() else {
+                return Ok(completed);
+            };
+
+            current = match parent.kind {
+                ParentKind::Sequence { mut children, entry_start, indentless } => {
+                    children.push(SequenceItem {
+                        span: Span::new(entry_start, completed.span.end),
+                        content: Some(completed),
+                    });
+                    ActiveFrame {
+                        props: parent.props,
+                        start: parent.start,
+                        kind: ActiveKind::Sequence { children, indentless },
                     }
                 }
-            }
+                ParentKind::BlockMappingValue { mut children } => {
+                    complete_mapping_value(children.last_mut().unwrap(), completed);
+                    ActiveFrame {
+                        props: parent.props,
+                        start: parent.start,
+                        kind: ActiveKind::BlockMapping { children },
+                    }
+                }
+                ParentKind::BlockMappingKey { mut children, key_start, explicit } => {
+                    let key = Some(build_mapping_key(key_start, explicit, completed));
+                    if let Some(child) =
+                        self.parse_mapping_value_into(&mut children, key, Some(key_start))?
+                    {
+                        frames.push(ParentFrame {
+                            props: parent.props,
+                            start: parent.start,
+                            kind: ParentKind::BlockMappingValue { children },
+                        });
+                        self.start_frame(child)
+                    } else {
+                        ActiveFrame {
+                            props: parent.props,
+                            start: parent.start,
+                            kind: ActiveKind::BlockMapping { children },
+                        }
+                    }
+                }
+                ParentKind::FlowMappingValue { mut children } => {
+                    complete_mapping_value(children.last_mut().unwrap(), completed);
+                    self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
+                    ActiveFrame {
+                        props: parent.props,
+                        start: parent.start,
+                        kind: ActiveKind::FlowMapping { children },
+                    }
+                }
+                ParentKind::FlowMappingKey { mut children, key_start, explicit } => {
+                    let key = Some(build_mapping_key(key_start, explicit, completed));
+                    if let Some(child) =
+                        self.parse_mapping_value_into(&mut children, key, Some(key_start))?
+                    {
+                        frames.push(ParentFrame {
+                            props: parent.props,
+                            start: parent.start,
+                            kind: ParentKind::FlowMappingValue { children },
+                        });
+                        self.start_frame(child)
+                    } else {
+                        self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
+                        ActiveFrame {
+                            props: parent.props,
+                            start: parent.start,
+                            kind: ActiveKind::FlowMapping { children },
+                        }
+                    }
+                }
+                ParentKind::FlowMappingLoneNode { mut children } => {
+                    children.push(build_lone_mapping_item(completed));
+                    self.expect_flow_separator(TokenKind::FlowMappingEnd)?;
+                    ActiveFrame {
+                        props: parent.props,
+                        start: parent.start,
+                        kind: ActiveKind::FlowMapping { children },
+                    }
+                }
+                ParentKind::FlowSequenceItem { mut children } => {
+                    children.push(FlowSequenceEntry::Item(completed));
+                    self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
+                    ActiveFrame {
+                        props: parent.props,
+                        start: parent.start,
+                        kind: ActiveKind::FlowSequence { children },
+                    }
+                }
+                ParentKind::FlowSequenceValue { mut children, implicit } => {
+                    let Some(FlowSequenceEntry::Pair(item)) = children.last_mut() else {
+                        unreachable!("flow sequence value frame must have a pending pair");
+                    };
+                    complete_mapping_value(item, completed);
+                    if implicit && self.eat(TokenKind::FlowMappingEnd)?.is_none() {
+                        return Err(self.flow_separator_error()?);
+                    }
+                    self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
+                    ActiveFrame {
+                        props: parent.props,
+                        start: parent.start,
+                        kind: ActiveKind::FlowSequence { children },
+                    }
+                }
+                ParentKind::FlowSequenceKey { mut children, key_start, explicit, implicit } => {
+                    let key = Some(build_mapping_key(key_start, explicit, completed));
+                    if let Some(child) =
+                        self.parse_flow_seq_pair_value_into(&mut children, key, Some(key_start))?
+                    {
+                        frames.push(ParentFrame {
+                            props: parent.props,
+                            start: parent.start,
+                            kind: ParentKind::FlowSequenceValue { children, implicit },
+                        });
+                        self.start_frame(child)
+                    } else {
+                        if implicit && self.eat(TokenKind::FlowMappingEnd)?.is_none() {
+                            return Err(self.flow_separator_error()?);
+                        }
+                        self.expect_flow_separator(TokenKind::FlowSequenceEnd)?;
+                        ActiveFrame {
+                            props: parent.props,
+                            start: parent.start,
+                            kind: ActiveKind::FlowSequence { children },
+                        }
+                    }
+                }
+            };
         }
     }
 
     // --------------------------------------------------------- mapping items
 
-    /// Begin parsing one `key: value` pair (block or flow; the token structure
-    /// is the same). The cursor must be at a `Key` or `Value` token.
-    fn begin_mapping_item(
-        &mut self,
-        next_frame: &mut Option<Frame<'a>>,
-    ) -> ParseResult<MappingItemStep<'a>> {
-        // A real `Key` token is always a literal `?`; a synthesized one is
-        // the scanner's retroactive marker for an implicit `key:`.
-        let key_token = self.eat(TokenKind::Key)?;
-        let key = if let Some(key_token) = key_token {
-            let explicit = !key_token.synthesized;
-            match self.begin_optional_node(true, next_frame)? {
-                OptionalNode::None => {
-                    // A synthesized marker with no content leaves no trace in the
-                    // source: no key.
-                    explicit.then_some(MappingKey { span: key_token.span, content: None, explicit })
-                }
-                OptionalNode::Leaf(node) => {
-                    Some(self.build_mapping_key(key_token.span.start, explicit, node))
-                }
-                OptionalNode::Container => {
-                    return Ok(MappingItemStep::Pending(MappingPending::Key {
-                        key_start: key_token.span.start,
-                        explicit,
-                    }));
-                }
+    /// Parse the optional key node following an already-consumed `Key` token.
+    #[inline]
+    fn parse_mapping_key(&mut self, key_token: Token) -> ParseResult<KeyStep<'a>> {
+        let explicit = !key_token.synthesized;
+        match self.begin_optional_node(true)? {
+            OptionalNode::None => {
+                // A synthesized marker with no content leaves no trace in the
+                // source: no key.
+                Ok(KeyStep::Done(explicit.then_some(MappingKey {
+                    span: key_token.span,
+                    content: None,
+                    explicit,
+                })))
             }
-        } else {
-            None
-        };
-
-        self.continue_mapping_item_value(key, key_token.map(|t| t.span.start), next_frame)
+            OptionalNode::Leaf(node) => {
+                Ok(KeyStep::Done(Some(build_mapping_key(key_token.span.start, explicit, node))))
+            }
+            OptionalNode::Container(child) => Ok(KeyStep::Container(child)),
+        }
     }
 
-    fn continue_mapping_item_value(
+    /// Parse an optional `: value` after `key` and push the resulting (or
+    /// placeholder) [`MappingItem`] into `children`.
+    ///
+    /// Returns `Ok(Some(child))` if the value is a container; in that case the
+    /// last item in `children` holds `key` and stores `value_token.span.start`
+    /// in `span.start` until [`complete_mapping_value`] finishes it.
+    fn parse_mapping_value_into(
         &mut self,
+        children: &mut Vec<'a, MappingItem<'a>>,
         key: Option<MappingKey<'a>>,
         key_token_start: Option<u32>,
-        next_frame: &mut Option<Frame<'a>>,
-    ) -> ParseResult<MappingItemStep<'a>> {
-        // The `Value` token is always the literal `:`; the value span starts there.
-        let value = if let Some(value_token) = self.eat(TokenKind::Value)? {
-            match self.begin_optional_node(true, next_frame)? {
-                OptionalNode::None => Some(MappingValue { span: value_token.span, content: None }),
-                OptionalNode::Leaf(node) => Some(MappingValue {
-                    span: Span::new(value_token.span.start, node.span.end),
-                    content: Some(self.alloc(node)),
-                }),
-                OptionalNode::Container => {
-                    return Ok(MappingItemStep::Pending(MappingPending::Value {
-                        key,
-                        value_start: value_token.span.start,
-                    }));
-                }
-            }
+    ) -> ParseResult<Option<ContainerStart<'a>>> {
+        if let Some(value_token) = self.eat(TokenKind::Value)? {
+            self.parse_value_after_token_into(children, key, value_token)
         } else {
-            None
-        };
-
-        Ok(MappingItemStep::Done(finish_mapping_item(key, value, key_token_start)))
+            children.push(finish_mapping_item(key, None, key_token_start));
+            Ok(None)
+        }
     }
 
-    fn resume_mapping_pending(
+    #[inline]
+    fn parse_value_after_token_into(
         &mut self,
-        pending: MappingPending<'a>,
-        node: Node<'a>,
-        next_frame: &mut Option<Frame<'a>>,
-    ) -> ParseResult<MappingItemStep<'a>> {
-        match pending {
-            MappingPending::Key { key_start, explicit } => {
-                let key = Some(self.build_mapping_key(key_start, explicit, node));
-                self.continue_mapping_item_value(key, Some(key_start), next_frame)
+        children: &mut Vec<'a, MappingItem<'a>>,
+        key: Option<MappingKey<'a>>,
+        value_token: Token,
+    ) -> ParseResult<Option<ContainerStart<'a>>> {
+        match self.begin_optional_node(true)? {
+            OptionalNode::None => {
+                let value = Some(MappingValue { span: value_token.span, content: None });
+                children.push(finish_mapping_item(key, value, None));
+                Ok(None)
             }
-            MappingPending::Value { key, value_start } => {
+            OptionalNode::Leaf(node) => {
                 let value = Some(MappingValue {
-                    span: Span::new(value_start, node.span.end),
-                    content: Some(self.alloc(node)),
+                    span: Span::new(value_token.span.start, node.span.end),
+                    content: Some(node),
                 });
-                Ok(MappingItemStep::Done(finish_mapping_item(key, value, None)))
+                children.push(finish_mapping_item(key, value, None));
+                Ok(None)
+            }
+            OptionalNode::Container(child) => {
+                children.push(MappingItem {
+                    span: Span::empty(value_token.span.start),
+                    key,
+                    value: None,
+                });
+                Ok(Some(child))
             }
         }
     }
 
-    fn build_mapping_key(&self, key_start: u32, explicit: bool, node: Node<'a>) -> MappingKey<'a> {
-        // An explicit key's span starts at the `?` indicator.
-        let start = if explicit { key_start } else { node.span.start };
-        let span = Span::new(start, node.span.end);
-        MappingKey { span, content: Some(self.alloc(node)), explicit }
-    }
-
-    fn build_lone_mapping_item(&self, node: Node<'a>) -> MappingItem<'a> {
-        let span = node.span;
-        MappingItem {
-            span,
-            key: Some(MappingKey { span, content: Some(self.alloc(node)), explicit: false }),
-            value: None,
+    /// Same as [`Self::parse_mapping_value_into`], but appends a boxed
+    /// [`FlowSequenceEntry::Pair`] to a flow sequence's children.
+    fn parse_flow_seq_pair_value_into(
+        &mut self,
+        children: &mut Vec<'a, FlowSequenceEntry<'a>>,
+        key: Option<MappingKey<'a>>,
+        key_token_start: Option<u32>,
+    ) -> ParseResult<Option<ContainerStart<'a>>> {
+        if let Some(value_token) = self.eat(TokenKind::Value)? {
+            match self.begin_optional_node(true)? {
+                OptionalNode::None => {
+                    let value = Some(MappingValue { span: value_token.span, content: None });
+                    let item = finish_mapping_item(key, value, None);
+                    children.push(FlowSequenceEntry::Pair(self.alloc(item)));
+                    Ok(None)
+                }
+                OptionalNode::Leaf(node) => {
+                    let value = Some(MappingValue {
+                        span: Span::new(value_token.span.start, node.span.end),
+                        content: Some(node),
+                    });
+                    let item = finish_mapping_item(key, value, None);
+                    children.push(FlowSequenceEntry::Pair(self.alloc(item)));
+                    Ok(None)
+                }
+                OptionalNode::Container(child) => {
+                    let item =
+                        MappingItem { span: Span::empty(value_token.span.start), key, value: None };
+                    children.push(FlowSequenceEntry::Pair(self.alloc(item)));
+                    Ok(Some(child))
+                }
+            }
+        } else {
+            let item = finish_mapping_item(key, None, key_token_start);
+            children.push(FlowSequenceEntry::Pair(self.alloc(item)));
+            Ok(None)
         }
     }
 
@@ -824,18 +1136,67 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn flow_separator_error(&mut self) -> ParseResult<Error> {
         let what = "token after a flow collection entry, expected `,` or the closing bracket";
         Ok(Error::new(ErrorKind::UnexpectedToken(what), self.peek()?.span))
     }
+
+    #[cold]
+    #[inline(never)]
+    fn unexpected_token_error(&self, what: &'static str) -> Error {
+        Error::new(ErrorKind::UnexpectedToken(what), self.peeked.expect("peeked token").span)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expected_node_error(&self) -> Error {
+        Error::new(ErrorKind::ExpectedNode, self.peeked.expect("peeked token").span)
+    }
 }
 
+#[inline]
 fn finish_node(props: Props, content: Content<'_>) -> Node<'_> {
     let content_span = content.span();
     let span = Span::new(props.start().unwrap_or(content_span.start), content_span.end);
     Node { span, props, content }
 }
 
+#[inline]
+fn build_mapping_key<'a>(
+    key_start: u32,
+    explicit: bool,
+    node: Box<'a, Node<'a>>,
+) -> MappingKey<'a> {
+    // An explicit key's span starts at the `?` indicator.
+    let start = if explicit { key_start } else { node.span.start };
+    let span = Span::new(start, node.span.end);
+    MappingKey { span, content: Some(node), explicit }
+}
+
+#[inline]
+fn build_lone_mapping_item<'a>(node: Box<'a, Node<'a>>) -> MappingItem<'a> {
+    let span = node.span;
+    MappingItem {
+        span,
+        key: Some(MappingKey { span, content: Some(node), explicit: false }),
+        value: None,
+    }
+}
+
+#[inline]
+fn complete_mapping_value<'a>(item: &mut MappingItem<'a>, node: Box<'a, Node<'a>>) {
+    let value_start = item.span.start;
+    let value_end = node.span.end;
+    item.value =
+        Some(MappingValue { span: Span::new(value_start, value_end), content: Some(node) });
+    let start = item.key.as_ref().map_or(value_start, |k| k.span.start);
+    let end = item.key.as_ref().map_or(value_end, |k| k.span.end.max(value_end));
+    item.span = Span::new(start, end);
+}
+
+#[inline]
 fn finish_mapping_item<'a>(
     key: Option<MappingKey<'a>>,
     value: Option<MappingValue<'a>>,
@@ -854,11 +1215,12 @@ fn finish_mapping_item<'a>(
     MappingItem { span: Span::new(start, end), key, value }
 }
 
-/// Span of a container from its (possibly empty) start token and its first and
-/// last children (children are in source order).
-fn container_span<T: HasSpan>(start: Span, first: Option<&T>, last: Option<&T>) -> Span {
-    let start_pos = first.map_or(start.start, |c| c.span().start.min(start.start));
-    let end_pos = last.map_or(start.end, |c| c.span().end.max(start.end));
+/// Span of a container from its start offset and its first and last children
+/// (children are in source order).
+#[inline]
+fn container_span<T: HasSpan>(start: u32, first: Option<&T>, last: Option<&T>) -> Span {
+    let start_pos = first.map_or(start, |c| c.span().start.min(start));
+    let end_pos = last.map_or(start, |c| c.span().end.max(start));
     Span::new(start_pos, end_pos)
 }
 
@@ -868,13 +1230,28 @@ trait HasSpan {
 }
 
 impl HasSpan for SequenceItem<'_> {
+    #[inline]
     fn span(&self) -> Span {
         self.span
     }
 }
 
 impl HasSpan for MappingItem<'_> {
+    #[inline]
     fn span(&self) -> Span {
         self.span
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod size_asserts {
+    use super::{ActiveFrame, ContainerStart, OptionalNode, ParentFrame};
+
+    #[test]
+    fn frame_sizes() {
+        assert_eq!(size_of::<ContainerStart>(), 16);
+        assert_eq!(size_of::<OptionalNode>(), 16);
+        assert_eq!(size_of::<ActiveFrame>(), 48);
+        assert_eq!(size_of::<ParentFrame>(), 48);
     }
 }
